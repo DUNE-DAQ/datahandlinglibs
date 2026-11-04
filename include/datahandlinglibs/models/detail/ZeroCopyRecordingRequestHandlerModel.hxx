@@ -105,6 +105,16 @@ ZeroCopyRecordingRequestHandlerModel<ReadoutType, LatencyBufferType>::record(
       size_t bytes_written = 0;
       size_t failed_writes = 0;
 
+      // ::write returns -1 on error and may write fewer bytes than requested; both count as a failure.
+      // Only bytes actually written are added to bytes_written.
+      auto write_checked = [&](const char* ptr, size_t len) -> bool {
+        ssize_t ret = ::write(m_fd, ptr, len);
+        if (ret > 0) {
+          bytes_written += static_cast<size_t>(ret);
+        }
+        return ret >= 0 && static_cast<size_t>(ret) == len;
+      };
+
       while (std::chrono::duration_cast<std::chrono::seconds>(current_time - start_of_recording).count() < duration) {
         if (!inherited::m_cleanup_requested || (inherited::m_next_timestamp_to_record == 0)) {
           size_t considered_chunks_in_loop = 0;
@@ -155,28 +165,19 @@ ZeroCopyRecordingRequestHandlerModel<ReadoutType, LatencyBufferType>::record(
             bool failed_write = false;
             if (current_write_pointer + chunk_size < current_end_pointer) {
               // We can write a whole chunk to file
-              failed_write |= !::write(m_fd, current_write_pointer, chunk_size);
-              if (!failed_write) {
-                bytes_written += chunk_size;
-              }
+              failed_write |= !write_checked(current_write_pointer, chunk_size);
               current_write_pointer += chunk_size;
             } else if (current_end_pointer < current_write_pointer) {
               if (current_write_pointer + chunk_size < end_of_buffer_pointer) {
                 // Write whole chunk to file
-                failed_write |= !::write(m_fd, current_write_pointer, chunk_size);
-                if (!failed_write) {
-                  bytes_written += chunk_size;
-                }
+                failed_write |= !write_checked(current_write_pointer, chunk_size);
                 current_write_pointer += chunk_size;
               } else {
                 // Write the last bit of the buffer without using O_DIRECT as it possibly doesn't fulfill the
                 // alignment requirement
                 fcntl(m_fd, F_SETFL, O_CREAT | O_WRONLY);
-                failed_write |= !::write(m_fd, current_write_pointer, end_of_buffer_pointer - current_write_pointer);
+                failed_write |= !write_checked(current_write_pointer, end_of_buffer_pointer - current_write_pointer);
                 fcntl(m_fd, F_SETFL, m_oflag);
-                if (!failed_write) {
-                  bytes_written += end_of_buffer_pointer - current_write_pointer;
-                }
                 current_write_pointer = start_of_buffer_pointer;
               }
             }
@@ -210,12 +211,10 @@ ZeroCopyRecordingRequestHandlerModel<ReadoutType, LatencyBufferType>::record(
            ReadoutType::fixed_payload_size);
         if (last_started_frame != current_write_pointer) {
           fcntl(m_fd, F_SETFL, O_CREAT | O_WRONLY);
-          if (!::write(m_fd,
-                       current_write_pointer,
-                       (last_started_frame + ReadoutType::fixed_payload_size) - current_write_pointer)) {
+          if (!write_checked(current_write_pointer,
+                             (last_started_frame + ReadoutType::fixed_payload_size) - current_write_pointer)) {
+            ++failed_writes;
             ers::warning(CannotWriteToFile(ERS_HERE, inherited::m_output_file));
-          } else {
-            bytes_written += (last_started_frame + ReadoutType::fixed_payload_size) - current_write_pointer;
           }
         }
       }
